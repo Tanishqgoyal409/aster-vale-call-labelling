@@ -1,0 +1,13 @@
+# secrets
+.env
+*.key
+
+# local environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.cache/
+
+# traces are regenerated and can be large
+*.trace.jsonl

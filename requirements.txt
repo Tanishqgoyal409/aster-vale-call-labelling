@@ -1,0 +1,3 @@
+# Python 3.12
+openai==3.59.0   # OpenAI-compatible client, used for Groq's /openai/v1 endpoint
+pytest==9.2.0    # tests only
