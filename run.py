@@ -71,7 +71,7 @@ class FailureStreak:
         """True when the run should stop."""
         if result.get("request_failed"):
             self.count += 1
-        elif "fallback" not in result:
+        elif "failed" not in result:
             self.count = 0
         return self.count >= MAX_FAILED_IN_A_ROW
 
@@ -85,7 +85,8 @@ def predict_all(rows: list[dict], client, concurrency: int, use_cache: bool) -> 
         futures = {pool.submit(pipeline.predict, row, client, use_cache): i for i, row in enumerate(rows)}
         for done, future in enumerate(as_completed(futures), 1):
             result = results[futures[future]] = future.result()
-            status = "fallback" if "fallback" in result else "timing fallback" if "timing_fallback" in result else "ok"
+            status = "failed (labels left empty)" if "failed" in result else \
+                "timing failed" if "timing_failed" in result else "ok"
             print(f"[{done}/{len(rows)}] {result['transcript_id']} {status}", file=sys.stderr)
             if streak.add(result):
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -129,9 +130,11 @@ def write_outputs(args: argparse.Namespace, results: list[dict]) -> None:
 def summary(results: list[dict], seconds: float) -> str:
     p_tok, c_tok = (sum(r["tokens"][i] for r in results) for i in (0, 1))
     cost = p_tok / 1e6 * llm.PRICE_PER_M_TOKENS[0] + c_tok / 1e6 * llm.PRICE_PER_M_TOKENS[1]
+    sources = [s for r in results for s in r.get("source", {}).values()]
     return (f"done in {seconds:.0f}s | rows: {len(results)} | "
-            f"fallback rows: {sum('fallback' in r for r in results)} | "
-            f"timing-only fallbacks: {sum('timing_fallback' in r for r in results)} | "
+            f"failed rows: {sum('failed' in r for r in results)} | "
+            f"timing requests failed: {sum('timing_failed' in r for r in results)} | "
+            f"labels from the model's own answer: {sources.count('model')}, left empty: {sources.count('empty')} | "
             f"LLM requests sent: {pipeline.STATS['requested']}, reused from disk: {pipeline.STATS['reused']} | "
             f"tokens in/out: {p_tok}/{c_tok} | est. cost ${cost:.3f}")
 
@@ -150,10 +153,10 @@ def main() -> None:
     results = predict_all(rows, client, args.concurrency, not args.no_cache)
     write_outputs(args, results)
     print(summary(results, time.monotonic() - started), file=sys.stderr)
-    if any("fallback" in r or "timing_fallback" in r for r in results):
+    if any("failed" in r or "timing_failed" in r for r in results):
         print("some requests failed; run the same command again to retry only those (saved answers are reused)",
               file=sys.stderr)
-    if all("fallback" in r for r in results):
+    if all("failed" in r for r in results):
         raise SystemExit(1)  # nothing was really labelled
 
 

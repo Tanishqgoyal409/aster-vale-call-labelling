@@ -51,15 +51,9 @@ def test_writes_jsonl_and_csv_with_exactly_the_five_columns(monkeypatch, tmp_pat
     assert read_csv(tmp_path / "pred.csv") == [preds[0]]
 
 
-def test_a_null_call_time_is_written_as_null_in_the_csv(monkeypatch, tmp_path):
-    row = {**ROW, "call_started_at": "not a time"}
-    monkeypatch.setattr(llm, "make_client", lambda: FakeClient())
-    source, out = write_input(tmp_path, [row]), tmp_path / "pred.jsonl"
-    monkeypatch.setattr("sys.argv", ["run.py", "--input", str(source), "--output", str(out)])
-    with pytest.raises(SystemExit) as stop:  # every row failed
-        run.main()
-    assert stop.value.code == 1
-    assert json.loads(out.read_text(encoding="utf-8"))["next_call_at"] is None
+def test_an_unreadable_call_time_still_labels_the_call_but_leaves_next_call_at_empty(monkeypatch, tmp_path):
+    preds = run_main(monkeypatch, tmp_path, FakeClient(*good()), [{**ROW, "call_started_at": "not a time"}])
+    assert preds[0]["sub_disposition"] == "Vague Deferral" and preds[0]["next_call_at"] is None
     assert read_csv(tmp_path / "pred.csv")[0]["next_call_at"] == "null"
 
 
@@ -88,8 +82,8 @@ def test_a_stopped_run_continues_from_the_saved_answers(monkeypatch, tmp_path):
 def test_a_failed_timing_request_keeps_the_labels_and_is_retried_next_time(monkeypatch, tmp_path, capsys):
     broken = FakeClient(reply(answer("outcome")), *[reply(None)] * llm.ATTEMPTS)
     preds = run_main(monkeypatch, tmp_path, broken)
-    assert preds[0]["sub_disposition"] == "Vague Deferral" and preds[0]["next_call_at"] == "2026-11-10T11:00:00+05:30"
-    assert "timing-only fallbacks: 1" in capsys.readouterr().err
+    assert preds[0]["sub_disposition"] == "Vague Deferral" and preds[0]["next_call_at"] is None  # not guessed
+    assert "timing requests failed: 1" in capsys.readouterr().err
     again = FakeClient(reply(answer("timing")))
     run_main(monkeypatch, tmp_path, again)
     assert again.calls == 1  # the outcome answer was not asked again
@@ -106,33 +100,39 @@ def test_five_failed_rows_in_a_row_stop_the_run_and_keep_the_old_output(monkeypa
 
 
 def test_only_api_failures_in_a_row_count_towards_stopping():
-    failed, good_row = {"fallback": True, "request_failed": True}, {}
-    bad_input = {"fallback": True, "request_failed": False}
+    failed, good_row = {"failed": True, "request_failed": True}, {}
+    bad_input = {"failed": True, "request_failed": False}
     streak = run.FailureStreak()
     assert not any(streak.add(r) for r in [failed] * 4 + [good_row] + [failed] * 4 + [bad_input] * 9)
-    assert streak.add({"timing_fallback": True, "request_failed": True})  # the fifth
+    assert streak.add({"timing_failed": True, "request_failed": True})  # the fifth
 
 
 def test_which_failures_are_marked_as_api_failures():
     down = pipeline.predict(ROW, FakeClient(*[reply(None)] * llm.ATTEMPTS))
     assert down["request_failed"]
-    assert not pipeline.predict({**ROW, "transcript": ""}, FakeClient())["request_failed"]
+    assert not pipeline.predict({**ROW, "transcript": ""}, FakeClient()).get("request_failed")
     too_large = openai.APIStatusError("Request too large", response=httpx2.Response(413, request=REQUEST), body=None)
     assert not pipeline.predict({**ROW, "transcript_id": "T9"}, FakeClient(too_large))["request_failed"]
 
 
-def test_one_failing_row_does_not_stop_the_others(monkeypatch, tmp_path):
+def test_one_failing_row_does_not_stop_the_others_and_is_left_empty(monkeypatch, tmp_path):
     client = FakeClient(*[reply(None)] * llm.ATTEMPTS, *good())
     preds = run_main(monkeypatch, tmp_path, client, [ROW, {**ROW, "transcript_id": "T2"}])
-    assert [p["sub_disposition"] for p in preds] == ["Further Discussion", "Vague Deferral"]
+    assert [p["sub_disposition"] for p in preds] == [None, "Vague Deferral"]  # nothing guessed for the failed row
+    assert all(preds[0][k] is None for k in OUTPUT_KEYS[1:])
 
 
-@pytest.mark.parametrize("bad", [{"transcript": "  "}, {"transcript": None}, {"transcript": ["a"]},
-                                 {"call_started_at": None}])
-def test_a_bad_row_gets_the_safe_default_without_a_request(bad):
+@pytest.mark.parametrize("empty", [{"transcript": "  "}, {"transcript": None}])
+def test_an_empty_transcript_is_unable_to_assess_without_a_request(empty):
     client = FakeClient()
-    out = pipeline.predict({**ROW, **bad}, client)
-    assert out["fallback"] and out["transcript_id"] == "T1" and client.calls == 0
+    out = pipeline.predict({**ROW, **empty}, client)
+    assert out["labels"] == pipeline.NO_DIALOGUE and "failed" not in out and client.calls == 0
+
+
+def test_a_transcript_that_is_not_text_is_left_empty_without_a_request():
+    client = FakeClient()
+    out = pipeline.predict({**ROW, "transcript": ["a"]}, client)
+    assert out["failed"] and set(out["labels"].values()) == {None} and client.calls == 0
 
 
 def test_bad_input_lines_are_skipped_not_fatal(tmp_path, capsys):

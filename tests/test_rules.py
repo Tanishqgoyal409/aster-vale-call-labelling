@@ -3,10 +3,11 @@ from datetime import datetime
 
 import pytest
 
-from aster_vale.rules import (APPOINTMENT_SCHEDULED, FOLLOW_UP_REQUIRED, INVALID_LEAD, NOT_INTERESTED, checked_day,
-                              checked_disposition, checked_lead_quality, checked_sub_disposition, customer_deferred,
-                              decide_labels, is_valid_pair, next_call_at)
-from aster_vale.schema import TIMING_SCHEMA, schema_error
+from aster_vale.rules import (APPOINTMENT_SCHEDULED, CONSULTATION_MODE_SUBS, FOLLOW_UP_REQUIRED, INVALID_LEAD,
+                              INVALID_LEAD_SUBS, NOT_INTERESTED, PAIRS, checked_day, checked_disposition,
+                              checked_lead_quality, checked_sub_disposition, customer_deferred, decide_labels,
+                              is_valid_pair, label_call, next_call_at)
+from aster_vale.schema import OUTCOME_SCHEMA, TIMING_SCHEMA, schema_error
 from aster_vale.timeparse import parse_call_time
 from helpers import answer
 
@@ -65,10 +66,50 @@ def test_blockers_beat_other_reasons_and_the_model_pick_decides_between_blockers
     assert checked_sub_disposition(FOLLOW_UP_REQUIRED, o) == "Family Discussion"
 
 
-@pytest.mark.parametrize("disposition", ["Invalid Lead", "Not Interested", "Appointment Scheduled",
-                                         "Follow-up Required", "Unable to Assess"])
+@pytest.mark.parametrize("disposition", ["Not Interested", "Follow-up Required", "Unable to Assess"])
 def test_the_pair_is_always_valid(disposition):
     assert is_valid_pair(disposition, checked_sub_disposition(disposition, {}))
+
+
+@pytest.mark.parametrize("disposition", ["Invalid Lead", "Appointment Scheduled"])
+def test_a_sub_disposition_the_checks_do_not_name_is_not_guessed(disposition):
+    with pytest.raises(KeyError):
+        checked_sub_disposition(disposition, outcome(consultation_mode="none"))
+
+
+def test_every_schema_code_has_a_sub_disposition():
+    checks = OUTCOME_SCHEMA["properties"]["disposition_checks"]["properties"]
+    assert set(checks["invalid_lead_reason"]["enum"]) - {"none"} == set(INVALID_LEAD_SUBS)
+    assert set(checks["consultation_mode"]["enum"]) - {"none"} == set(CONSULTATION_MODE_SUBS)
+    assert set(INVALID_LEAD_SUBS.values()) == set(PAIRS[INVALID_LEAD])
+    assert set(CONSULTATION_MODE_SUBS.values()) == set(PAIRS[APPOINTMENT_SCHEDULED])
+
+
+def booked(mode="none", picked="Clinic Visit", quality="High"):
+    o = outcome(confirmed_slot_day_and_time=True, consultation_mode=mode)
+    o["direct_disposition"], o["direct_sub_disposition"], o["direct_lead_quality"] = \
+        APPOINTMENT_SCHEDULED, picked, quality
+    return o
+
+
+def test_a_label_the_rules_cannot_settle_comes_from_the_model_if_valid_else_is_empty():
+    labels, source, problems = label_call(booked(picked="Online Consultation"), timing(), WHEN)
+    assert labels["sub_disposition"] == "Online Consultation" and source["sub_disposition"] == "model"
+    assert labels["lead_quality"] == "High" and source["lead_quality"] == "model"  # no booked day in the timing answer
+    assert any(p.startswith("sub_disposition: KeyError") for p in problems)
+    labels, source, _ = label_call(booked(picked="Travel Constraint", quality="Low"), timing(), WHEN)
+    assert labels["sub_disposition"] is None and source["sub_disposition"] == "empty"  # not a booking label
+    assert labels["lead_quality"] is None and source["lead_quality"] == "empty"  # not a booking quality
+    assert source["disposition"] == "rules" and labels["next_call_at"] is None
+
+
+def test_an_open_call_without_timing_or_call_time_gets_no_next_call():
+    o = outcome(meaningful_dialogue=True)
+    for t, when in ((None, WHEN), (timing(), None)):
+        labels, source, problems = label_call(o, t, when)
+        assert labels["next_call_at"] is None and source["next_call_at"] == "empty" and problems
+    labels, source, problems = label_call(outcome(unconditional_final_refusal=True), None, None)
+    assert labels["next_call_at"] is None and source["next_call_at"] == "rules"  # closed: no next call is the rule
 
 
 def test_a_money_worry_is_not_only_enquiring():
@@ -79,12 +120,15 @@ def test_a_money_worry_is_not_only_enquiring():
     assert checked_lead_quality(FOLLOW_UP_REQUIRED, o, WHEN) == "Low"
 
 
-@pytest.mark.parametrize("booking, expected", [
-    ({"kind": "tomorrow"}, "High"), ({"kind": "in_n_days", "n": 20}, "Medium"),
-    ({"kind": "in_n_days", "n": 10 ** 12}, "High"), (None, "High"),  # an absurd or missing day
-])
+@pytest.mark.parametrize("booking, expected", [({"kind": "tomorrow"}, "High"), ({"kind": "in_n_days", "n": 20}, "Medium")])
 def test_booked_lead_quality(booking, expected):
     assert checked_lead_quality(APPOINTMENT_SCHEDULED, {}, WHEN, booking) == expected
+
+
+@pytest.mark.parametrize("booking", [{"kind": "in_n_days", "n": 10 ** 12}, None])  # an absurd or missing day
+def test_booked_lead_quality_is_not_guessed_without_a_day(booking):
+    with pytest.raises(ValueError, match="booked day is unknown"):
+        checked_lead_quality(APPOINTMENT_SCHEDULED, {}, WHEN, booking)
 
 
 def test_next_call():

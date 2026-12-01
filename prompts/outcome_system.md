@@ -10,9 +10,9 @@ Output valid JSON matching the schema. Judge strictly from the transcript provid
 
 # Step 1 — Independent Verification Checks (`disposition_checks`, `sub_checks`, `quality_checks`)
 Evaluate each check independently based strictly on the final operative state of the call:
-- In `disposition_checks`, evaluate each disposition gate on its own: for each gate, write the exact transcript `quote` supporting or refuting it (`""` if no relevant line), then Python sets `applies`.
+- In `disposition_checks`, evaluate each disposition gate on its own: for each gate, write the exact transcript `quote` supporting or refuting it (`""` if no relevant line), then set `applies` from that quote (`false` if the quote is `""`).
 - In `sub_checks`, evaluate **all 9** Follow-up mid-subfields independently: for each subfield, write its short `note` (relevant quote or brief note on why it does/does not apply at the end of the call, or `""` if clearly absent) **before** setting `applies` (`true` only if it is an operative factor at call end).
-- In `quality_checks`, evaluate each readiness risk signal independently: for each signal, write the exact transcript `quote` supporting or refuting it (`""` if no relevant line), then Python sets `applies`.
+- In `quality_checks`, evaluate each readiness risk signal independently: for each signal, write the exact transcript `quote` supporting or refuting it (`""` if no relevant line), then set `applies` from that quote (`false` if the quote is `""`).
 - Only **after** completing all mid-subfields and their notes, select `direct_disposition`, `direct_sub_disposition` (which single field best fits the final operative state), and `direct_lead_quality`.
 
 # Step 2 — Disposition (`direct_disposition`, Strict Precedence)

@@ -200,6 +200,9 @@ Unable to Assess.
   these four fields are sent to the model.
 - **Output:** one line per call with exactly five keys: `transcript_id`, `disposition`, `sub_disposition`,
   `lead_quality`, `next_call_at`. `next_call_at` is JSON `null` or a time like `2026-10-20T11:00:00+05:30`.
+- **Timezone:** all times are read and written in Asia/Kolkata (+05:30). The clinic is in India, every input is
+  Asia/Kolkata, and the output contract requires +05:30. The `timezone` field is shown to the model but not used in the
+  time calculations.
 - **CSV copy:** the same rows and columns are written next to the JSONL file with a `.csv` ending (`--csv` to name it).
   An empty `next_call_at` appears as `null`. It opens directly in Excel.
 - **Right answers in the CSV:** with `--gold`, each label is followed by `gold_disposition`, `gold_sub_disposition`,
@@ -227,10 +230,13 @@ Every model answer is saved in `.cache/llm/` as soon as it arrives, one file per
 |---|---|
 | A line that is not a JSON object, no `transcript_id`, or a repeated ID | skipped with a warning |
 | UTF-16 input (PowerShell's `>`), a byte order mark, or bad characters | read; bad characters are replaced with a warning |
-| Empty or non-text transcript, unreadable `call_started_at` | no request; the call gets the safe default and is marked |
+| Empty transcript | no request; Unable to Assess / Incomplete Conversation / Not Assessable, the rule for no dialogue |
+| Non-text transcript | no request; all four labels left empty (`null`) and the call is marked as failed |
+| Unreadable `call_started_at` | the call is still labelled; `next_call_at` is left empty, and a booking's High/Medium comes from the model's own label |
 | Wrong key, no credit, no access or unknown model | the run stops at once; no predictions are written |
-| Rate limits, timeouts, server errors, empty, cut-off or badly shaped replies | retried |
-| One call that still fails | only that call gets the default; the others continue |
+| Rate limits, timeouts, server errors, empty, cut-off or badly shaped replies | retried; a badly shaped reply is sent back to the model with the reason it was rejected |
+| One call that still fails | its labels are left empty (`null`), never guessed; the others continue, and running the command again retries it |
+| A label the rules cannot settle (e.g. a booking with no mode or no readable day) | the model's own label for that field if it is a valid one, otherwise empty; the trace records each label's `source` and the `problems` |
 | 5 calls in a row fail on the API (such as an outage) | the run stops; no predictions are written, so earlier outputs stay; saved answers are reused next time |
 | Every call failing | outputs are written and the command exits with code 1 |
 | An impossible number from the model (such as "in 999999999999 days") | ignored as a time, without crashing |

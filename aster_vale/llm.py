@@ -75,16 +75,19 @@ def retry_wait(err: Exception) -> float | None:
 
 def request(client: openai.OpenAI, messages: list[dict], call: str, schema: dict, cached):
     """Send one request with retries. Before every retry `cached()` is checked, so an answer saved meanwhile by another
-    run is used instead of paying again. Returns (answer, prompt_tokens, completion_tokens, came_from_disk)."""
+    run is used instead of paying again. A rejected answer (bad JSON or wrong shape) is sent back on the next try with
+    the reason, so the model can fix it. Returns (answer, prompt_tokens, completion_tokens, came_from_disk)."""
     p_tok = c_tok = 0
     attempt = rate_waits = blanks = 0
+    correction = []  # the last rejected answer and why it was rejected
     while True:
         if (attempt or rate_waits) and (answer := cached()) is not None:
             return answer, p_tok, c_tok, True
+        content = None
         try:
             resp = client.chat.completions.create(
                 model=MODEL,
-                messages=messages,
+                messages=messages + correction,
                 response_format={"type": "json_schema",
                                  "json_schema": {"name": call, "strict": True, "schema": schema}},
                 **SETTINGS,
@@ -96,7 +99,8 @@ def request(client: openai.OpenAI, messages: list[dict], call: str, schema: dict
             if not resp.choices or not resp.choices[0].message.content:
                 reason = resp.choices[0].finish_reason if resp.choices else getattr(resp, "error", None)
                 raise RuntimeError(f"no answer from the model ({call} call): {reason}")
-            answer = json.loads(resp.choices[0].message.content)
+            content = resp.choices[0].message.content
+            answer = json.loads(content)
             if error := schema_error(answer, schema):
                 raise ValueError(error)
             if is_blank(answer):
@@ -117,4 +121,8 @@ def request(client: openai.OpenAI, messages: list[dict], call: str, schema: dict
             attempt += 1
             if attempt >= ATTEMPTS:
                 raise
+            if content is not None and isinstance(e, ValueError):  # bad JSON or wrong shape: say what to fix
+                correction = [{"role": "assistant", "content": content},
+                              {"role": "user", "content": f"That answer was rejected: {str(e)[:300]}. Send the "
+                                                          "complete answer again, as JSON that follows the schema."}]
             time.sleep(2 ** attempt * random.uniform(*BACKOFF_JITTER))

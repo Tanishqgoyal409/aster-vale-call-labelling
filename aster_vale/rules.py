@@ -25,6 +25,14 @@ PAIRS = {
                          "Further Discussion"],
 }
 LEAD_QUALITIES = ["High", "Medium", "Low", "Not Qualified", "Not Assessable"]
+# The lead qualities each disposition can have (the assignment's policy, as in checked_lead_quality)
+LEAD_QUALITY_FOR = {
+    INVALID_LEAD: ["Not Qualified"],
+    NOT_INTERESTED: ["Low"],
+    APPOINTMENT_SCHEDULED: ["High", "Medium"],
+    UNABLE_TO_ASSESS: ["Not Assessable"],
+    FOLLOW_UP_REQUIRED: ["Medium", "Low", "Not Assessable"],
+}
 CLOSED_DISPOSITIONS = (INVALID_LEAD, NOT_INTERESTED, UNABLE_TO_ASSESS)  # no next call
 
 # Follow-up reasons as (label, sub_checks key, rank). The lowest rank wins; rank 1 holds the blockers.
@@ -92,14 +100,15 @@ def checked_disposition(outcome: dict) -> str:
 
 
 def checked_sub_disposition(disposition: str, outcome: dict) -> str:
-    """The sub_disposition that belongs to `disposition`, from the checks behind it."""
+    """The sub_disposition that belongs to `disposition`, from the checks behind it. Raises KeyError when the checks
+    do not name one (e.g. a booking whose mode is 'none'), instead of guessing."""
     dc = outcome.get("disposition_checks", {})
     if disposition == INVALID_LEAD:
-        return INVALID_LEAD_SUBS.get(dc.get("invalid_lead_reason"), "No Pain Need")
+        return INVALID_LEAD_SUBS[dc["invalid_lead_reason"]]
     if disposition == NOT_INTERESTED:
         return "Do Not Contact" if applies(dc, "do_not_contact_requested") else "Explicit Refusal"
     if disposition == APPOINTMENT_SCHEDULED:
-        return CONSULTATION_MODE_SUBS.get(dc.get("consultation_mode"), "Clinic Visit")
+        return CONSULTATION_MODE_SUBS[dc["consultation_mode"]]
     if disposition == UNABLE_TO_ASSESS:
         return "Incomplete Conversation"
     return follow_up_reason(outcome)
@@ -131,10 +140,12 @@ def checked_lead_quality(disposition: str, outcome: dict, call_dt: datetime, boo
         return "Low"
     if disposition == APPOINTMENT_SCHEDULED:
         try:
-            slot = resolve_day(booking_day, call_dt, None) if booking_day else None
+            slot = resolve_day(booking_day, call_dt, None) if booking_day and call_dt else None
         except (OverflowError, ValueError, TypeError):  # an absurd day number from the model
             slot = None
-        return "Medium" if slot and (slot - call_dt.date()).days > 6 else "High"
+        if slot is None:  # High and Medium depend on the day: do not guess it
+            raise ValueError("the booked day is unknown, so High or Medium cannot be decided")
+        return "Medium" if (slot - call_dt.date()).days > 6 else "High"
 
     qc = outcome.get("quality_checks", {})
     dispute_without_plan = (qc.get("pain_dispute_quote", "").strip() and next_step is not None
@@ -197,8 +208,58 @@ def next_call_at(disposition: str, timing: dict | None, call_dt: datetime) -> st
 
 # ------------------------------------------------------------------------------------------------------ all four
 
+def known_next_call_at(disposition: str, timing: dict | None, call_dt: datetime | None) -> str | None:
+    """next_call_at, but raises instead of guessing when an open call lacks the call time or the timing answer."""
+    if disposition in CLOSED_DISPOSITIONS:
+        return None
+    if call_dt is None:
+        raise ValueError("call_started_at could not be read")
+    if timing is None:
+        raise ValueError("there is no timing answer")
+    return next_call_at(disposition, timing, call_dt)
+
+
+def label_call(outcome: dict, timing: dict | None, call_dt: datetime | None) -> tuple[dict, dict, list[str]]:
+    """The four labels, where each came from, and what went wrong. Each label is settled on its own: by the rules;
+    if they cannot, by the model's own label when it is a valid one; otherwise it is left empty (None). Never a fixed
+    guess."""
+    labels, source, problems = {}, {}, []
+
+    def settle(field, rule, model_label=None):
+        try:
+            labels[field], source[field] = rule(), "rules"
+            return
+        except Exception as e:
+            problems.append(f"{field}: {type(e).__name__}: {e}")
+        labels[field], source[field] = (model_label, "model") if model_label is not None else (None, "empty")
+
+    def given(disposition):
+        if disposition is None:
+            raise ValueError("there is no disposition")
+        return disposition
+
+    direct = outcome.get("direct_disposition")
+    settle("disposition", lambda: checked_disposition(outcome), direct if direct in PAIRS else None)
+    disposition = labels["disposition"]
+
+    picked = outcome.get("direct_sub_disposition")
+    settle("sub_disposition", lambda: checked_sub_disposition(given(disposition), outcome),
+           picked if is_valid_pair(disposition, picked) else None)
+
+    quality = outcome.get("direct_lead_quality")
+    booking_day = timing.get("booking_check", {}).get("booking_day") if timing else None
+    next_step = timing.get("deferral_check", {}).get("customer_next_step_quote", "") if timing else None
+    settle("lead_quality",
+           lambda: checked_lead_quality(given(disposition), outcome, call_dt, booking_day, next_step),
+           quality if quality in LEAD_QUALITY_FOR.get(disposition, []) else None)
+
+    settle("next_call_at", lambda: known_next_call_at(given(disposition), timing, call_dt))
+    return labels, source, problems
+
+
 def decide_labels(outcome: dict, timing: dict | None, call_dt: datetime) -> dict:
-    """The four labels for one call. `timing` is None if the timing request failed."""
+    """The four labels for one call, by the rules alone (raises if they cannot settle one). `timing` is None if the
+    timing request failed."""
     disposition = checked_disposition(outcome)
     booking_day = timing.get("booking_check", {}).get("booking_day") if timing else None
     next_step = timing.get("deferral_check", {}).get("customer_next_step_quote", "") if timing else None

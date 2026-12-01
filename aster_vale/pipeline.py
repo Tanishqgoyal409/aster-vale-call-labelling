@@ -6,9 +6,9 @@ import threading
 from datetime import timedelta
 
 from . import checkpoint, llm
-from .rules import FOLLOW_UP_REQUIRED, decide_labels
+from .rules import UNABLE_TO_ASSESS, label_call
 from .schema import OUTCOME_SCHEMA, TIMING_SCHEMA, is_blank
-from .timeparse import days_later_at_11, format_ts, parse_call_time
+from .timeparse import parse_call_time
 
 INPUT_KEYS = ["transcript_id", "call_started_at", "timezone", "transcript"]
 PROMPTS = llm.PROJECT / "prompts"
@@ -22,6 +22,9 @@ CALLS = {  # request type -> (system prompt, answer format)
 FINGERPRINT = hashlib.sha256(json.dumps([CALLS, USER_TEMPLATE, llm.MODEL, llm.SETTINGS,
                                          llm.REASONING_EFFORT]).encode()).hexdigest()[:12]
 CALENDAR_DAYS = 35
+# The assignment's labels for a call with no dialogue at all
+NO_DIALOGUE = {"disposition": UNABLE_TO_ASSESS, "sub_disposition": "Incomplete Conversation",
+               "lead_quality": "Not Assessable", "next_call_at": None}
 
 STATS = {"requested": 0, "reused": 0}
 KEY_LOCKS, LOCKS_GUARD = {}, threading.Lock()
@@ -29,17 +32,18 @@ KEY_LOCKS, LOCKS_GUARD = {}, threading.Lock()
 
 def build_messages(rec: dict, call: str) -> list[dict]:
     """The 4 input fields, with transcript lines numbered so evidence can cite them, plus a 35-day calendar so the
-    model can read 'Wednesday' or 'the 18th'."""
-    call_dt = parse_call_time(rec["call_started_at"])
+    model can read 'Wednesday' or 'the 18th'. An unreadable call time leaves out the weekday and the calendar."""
+    call_dt = read_call_time(rec["call_started_at"])
     day_names = {0: " (today)", 1: " (tomorrow)", 2: " (day after tomorrow)"}
-    days = [call_dt.date() + timedelta(days=i) for i in range(CALENDAR_DAYS)]
+    days = [call_dt.date() + timedelta(days=i) for i in range(CALENDAR_DAYS)] if call_dt else []
     lines = rec["transcript"].replace("\r\n", "\n").replace("\r", "\n").split("\n")
     user = USER_TEMPLATE.format(
         transcript_id=rec["transcript_id"],
         call_started_at=rec["call_started_at"],
-        call_weekday=call_dt.strftime("%A"),
+        call_weekday=call_dt.strftime("%A") if call_dt else "weekday unknown",
         timezone=rec.get("timezone") or "Asia/Kolkata",
-        calendar="\n".join(f"- {d.strftime('%A')} {d.isoformat()}{day_names.get(i, '')}" for i, d in enumerate(days)),
+        calendar="\n".join(f"- {d.strftime('%A')} {d.isoformat()}{day_names.get(i, '')}" for i, d in enumerate(days))
+        or "- unknown: the call time could not be read",
         transcript="\n".join(f"L{i}: {line}" for i, line in enumerate(lines, 1)),
     )
     return [{"role": "system", "content": CALLS[call][0]}, {"role": "user", "content": user}]
@@ -83,39 +87,59 @@ def input_record(row: dict) -> dict:
     return {k: v if k == "transcript" else v.strip() for k, v in rec.items()}
 
 
-def predict(row: dict, client, use_cache: bool = True) -> dict:
-    """Labels for one row, plus the model answers and tokens behind them. Never raises for a bad row or a failed
-    request (only for a fatal error such as a wrong key): the row gets a safe default and is marked."""
-    rec = input_record(row)
-    out = {"transcript_id": rec["transcript_id"], "tokens": [0, 0]}
-    call_dt = None
-    requesting = False  # True while an API request could be what fails
+def read_call_time(call_started_at: str):
+    """The call time, or None if it cannot be read."""
     try:
-        call_dt = parse_call_time(rec["call_started_at"])
-        if not isinstance(row.get("transcript"), str) or not rec["transcript"].strip():
-            raise ValueError("transcript is empty or not text")
-        requesting = True
+        return parse_call_time(call_started_at)
+    except (ValueError, TypeError):
+        return None
+
+
+def predict(row: dict, client, use_cache: bool = True) -> dict:
+    """Labels for one row, plus the model answers, tokens, where each label came from (`source`) and what went wrong
+    (`problems`). Never raises for a bad row or a failed request (only for a fatal error such as a wrong key).
+    Nothing is guessed: a label that cannot be settled is left empty (None)."""
+    rec = input_record(row)
+    tid = rec["transcript_id"]
+    out = {"transcript_id": tid, "tokens": [0, 0]}
+    problems = []
+
+    def finish(labels, source):
+        out.update(labels=labels, source=source)
+        if problems:
+            out["problems"] = problems
+            print(f"{tid}: " + " | ".join(problems), file=sys.stderr)
+        return out
+
+    call_dt = read_call_time(rec["call_started_at"])
+    if call_dt is None:
+        problems.append(f"call_started_at could not be read: {rec['call_started_at']!r}")
+    transcript = row.get("transcript")
+    if transcript is None or (isinstance(transcript, str) and not transcript.strip()):
+        problems.append("the transcript is empty: no dialogue, so Unable to Assess")
+        return finish(dict(NO_DIALOGUE), dict.fromkeys(NO_DIALOGUE, "rules"))
+    if not isinstance(transcript, str):
+        problems.append("the transcript is not text")
+        out["failed"] = True
+        return finish(dict.fromkeys(NO_DIALOGUE), dict.fromkeys(NO_DIALOGUE, "empty"))
+
+    try:
         outcome, p1, c1 = extract(client, rec, "outcome", use_cache)
-        timing, p2, c2 = None, 0, 0
-        try:
-            timing, p2, c2 = extract(client, rec, "timing", use_cache)
-        except Exception as e:
-            if llm.is_fatal(e):
-                raise
-            # keep the labels; only next_call_at falls back to "nothing agreed"
-            print(f"{rec['transcript_id']}: timing request failed ({type(e).__name__}: {str(e)[:200]})", file=sys.stderr)
-            out["timing_fallback"] = True
-            out["request_failed"] = not llm.is_too_large(e)
-        requesting = False
-        out.update(answer={"outcome": outcome, "timing": timing}, tokens=[p1 + p2, c1 + c2],
-                   labels=decide_labels(outcome, timing, call_dt))
     except Exception as e:
         if llm.is_fatal(e):
             raise
-        print(f"{rec['transcript_id']}: {type(e).__name__}: {str(e)[:300]} -> fallback", file=sys.stderr)
-        out["labels"] = {  # the most common answer, so the ID can still score
-            "disposition": FOLLOW_UP_REQUIRED, "sub_disposition": "Further Discussion", "lead_quality": "Medium",
-            "next_call_at": format_ts(days_later_at_11(call_dt, 1)) if call_dt else None}
-        out["fallback"] = True
-        out["request_failed"] = requesting and not llm.is_too_large(e)
-    return out
+        problems.append(f"outcome request failed: {type(e).__name__}: {str(e)[:200]}")
+        out.update(failed=True, request_failed=not llm.is_too_large(e))
+        return finish(dict.fromkeys(NO_DIALOGUE), dict.fromkeys(NO_DIALOGUE, "empty"))
+    timing, p2, c2 = None, 0, 0
+    try:
+        timing, p2, c2 = extract(client, rec, "timing", use_cache)
+    except Exception as e:
+        if llm.is_fatal(e):
+            raise
+        problems.append(f"timing request failed: {type(e).__name__}: {str(e)[:200]}")
+        out.update(timing_failed=True, request_failed=not llm.is_too_large(e))
+    out.update(answer={"outcome": outcome, "timing": timing}, tokens=[p1 + p2, c1 + c2])
+    labels, source, label_problems = label_call(outcome, timing, call_dt)
+    problems.extend(label_problems)
+    return finish(labels, source)

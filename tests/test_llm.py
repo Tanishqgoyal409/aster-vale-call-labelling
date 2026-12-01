@@ -56,6 +56,18 @@ def test_empty_reply_bad_json_and_incomplete_answer_are_retried():
     assert mark_of(pipeline.extract(client, REC, "outcome")[0]) == "1" and client.calls == 4
 
 
+def test_a_rejected_answer_is_sent_back_with_the_reason():
+    sent = []
+    client = FakeClient(reply({"evidence": ["x"]}), reply(answer("outcome", "1")))
+    original = client.chat.completions.create
+    client.chat.completions.create = lambda **kw: sent.append(kw["messages"]) or original(**kw)
+    assert mark_of(pipeline.extract(client, REC, "outcome")[0]) == "1"
+    first, second = sent
+    assert second[:len(first)] == first and second[-2]["role"] == "assistant"
+    assert "rejected" in second[-1]["content"] and "missing" in second[-1]["content"]
+    assert path_for("outcome").exists()  # saved under the original request, so the next run reuses it
+
+
 def test_gives_up_after_attempts():
     client = FakeClient(*[reply(None)] * llm.ATTEMPTS)
     with pytest.raises(RuntimeError, match="no answer from the model"):

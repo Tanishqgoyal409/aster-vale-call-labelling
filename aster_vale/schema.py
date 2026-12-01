@@ -32,16 +32,8 @@ OUTCOME_EVIDENCE = {"type": "array", "items": {"type": "string"},
 OUTCOME_FINAL_STATE_SUMMARY = {"type": "string",
                                "description": "1-2 sentences summarizing the customer's final operative stance and any unresolved blocker at call end."}
 
-# Disposition checks - each with a transcript quote and an `applies` flag that Python reads
-# Pattern: {quote: "...exact transcript line(s)...", applies: true/false}
-DISPOSITION_CHECK_FIELD = obj(
-    "Quote from transcript supporting or refuting this gate; Python sets applies.",
-    quote={"type": "string", "description": "Exact transcript line(s) supporting or refuting this gate; '' if no relevant line."},
-    applies={"type": "boolean", "description": "True if this gate applies at call end (Python verifies from quote)."},
-)
-
 DISPOSITION_CHECKS = obj(
-    "Independent verification checks for each disposition gate: provide quote from transcript, Python evaluates applies.",
+    "Independent checks for each disposition gate: for each, fill quote first, then decide applies from it.",
     invalid_lead_reason=enum(
         ["none", "test_enquiry", "wrong_contact", "no_pain_need", "under_15_exclusion", "outside_service_area"],
         "Definitive disqualification reason, or 'none'. Use 'none' unless a transcript line supports it. 'no_pain_need' only if no pain, joint, spine, nerve, muscle or stiffness problem is mentioned at all; other illnesses alongside a pain problem do not count."
@@ -51,17 +43,17 @@ DISPOSITION_CHECKS = obj(
     unconditional_final_refusal=obj(
         "Customer gave an unconditional final refusal of care or contact with no door left open (or cancelled a booking without rescheduling). Not a refusal: conditional pushback waiting on agent (wanting details/pricing first), postponing, or rejecting one treatment while leaving future contact open.",
         quote={"type": "string", "description": "Exact transcript line(s) showing customer's unconditional final refusal; '' if none."},
-        applies={"type": "boolean", "description": "True if unconditional final refusal applies at call end (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if an unconditional final refusal stands at call end. Must be supported by quote; false if quote is ''."},
     ),
     do_not_contact_requested=obj(
         "Customer explicitly asked not to be called or to remove their number (explicit DNC request). This beats Explicit Refusal for sub-disposition.",
         quote={"type": "string", "description": "Exact transcript line(s) showing customer's explicit do-not-contact request; '' if none."},
-        applies={"type": "boolean", "description": "True if do-not-contact was explicitly requested (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if do-not-contact was explicitly requested. Must be supported by quote; false if quote is ''."},
     ),
     confirmed_slot_day_and_time=obj(
         "Both sides mutually confirmed a consultation with BOTH a specific day AND a specific time/window. Not a booking: mentioning only a day without a time, general intent to visit, or saying they will call later to confirm. A slot the customer accepts stays booked even if they also say they might come earlier or later; their last word on the slot decides.",
         quote={"type": "string", "description": "Exact transcript line(s) showing mutual confirmation of both day and time; '' if none."},
-        applies={"type": "boolean", "description": "True if both day and time were confirmed for consultation (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if both day and time were confirmed for consultation. Must be supported by quote; false if quote is ''."},
     ),
     consultation_mode=enum(
         ["none", "clinic_visit", "online_consultation", "rescheduled"],
@@ -70,7 +62,7 @@ DISPOSITION_CHECKS = obj(
     meaningful_dialogue=obj(
         "Dialogue was intelligible and sufficient to assess intent (not immediate drop, silence, unintelligible audio, or unresolved caller identity).",
         quote={"type": "string", "description": "Exact transcript line(s) showing meaningful dialogue occurred; '' if none."},
-        applies={"type": "boolean", "description": "True if dialogue was meaningful enough to assess intent (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if dialogue was meaningful enough to assess intent. Must be supported by quote; false if quote is ''."},
     ),
 )
 
@@ -115,16 +107,8 @@ SUB_CHECKS = obj(
     ),
 )
 
-# Quality checks - each with a transcript quote and an `applies` flag that Python reads
-# Pattern: {quote: "...exact transcript line(s)...", applies: true/false}
-QUALITY_CHECK_FIELD = obj(
-    "Quote from transcript supporting or refuting this signal; Python sets applies.",
-    quote={"type": "string", "description": "Exact transcript line(s) supporting or refuting this signal; '' if no relevant line."},
-    applies={"type": "boolean", "description": "True if this signal applies at call end (Python verifies from quote)."},
-)
-
 QUALITY_CHECKS = obj(
-    "Readiness risk signals: provide quote from transcript, Python evaluates applies.",
+    "Readiness risk signals: for each, fill quote first, then decide applies from it.",
     pain_dispute_quote=text("If the customer ever says the problem is not pain or not what the clinic treats ('it isn't pain, it's something else'), copy that line, whatever happens later and even if the clinic does treat it; '' if they never say so."),
     disputes_pain_care_need=obj(
         "The customer says the problem is not pain or not what the clinic treats, AND the call ends with no booking interest and no final refusal. Judge the customer's own claim, even if the clinic does treat that problem. A refusal that depends on information the agent has not given is not final.",
@@ -134,24 +118,24 @@ QUALITY_CHECKS = obj(
     rejects_offered_treatment=obj(
         "Customer rejects the offered treatment leaving only a vague non-committal reply (no concrete return plan).",
         quote={"type": "string", "description": "Exact transcript line(s) showing customer rejects offered treatment with no concrete plan; '' if none."},
-        applies={"type": "boolean", "description": "True if customer rejects offered treatment with no concrete return plan (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if customer rejects offered treatment with no concrete return plan. Must be supported by quote; false if quote is ''."},
     ),
     only_enquiring_treated_elsewhere=obj(
         "Customer is only enquiring while care continues elsewhere with no plan to visit Aster Vale.",
         quote={"type": "string", "description": "Exact transcript line(s) showing customer is enquiring while treated elsewhere with no visit plan; '' if none."},
-        applies={"type": "boolean", "description": "True if customer is purely enquiring while continuing treatment elsewhere with no plan to visit (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if customer is purely enquiring while continuing treatment elsewhere with no plan to visit. Must be supported by quote; false if quote is ''."},
     ),
     stated_delay_over_one_month=obj(
         "Customer stated their own personal delay of more than ~1 month before consulting.",
         quote={"type": "string", "description": "Exact transcript line(s) showing customer states delay >1 month; '' if none."},
-        applies={"type": "boolean", "description": "True if customer stated personal delay of more than ~1 month (Python verifies from quote)."},
+        applies={"type": "boolean", "description": "True if customer stated personal delay of more than ~1 month. Must be supported by quote; false if quote is ''."},
     ),
 )
 
 # Final direct labels (decided after all checks)
 DISPOSITION_ENUM = enum(
     ["Invalid Lead", "Not Interested", "Appointment Scheduled", "Follow-up Required", "Unable to Assess"],
-    "Decide using evidence, final_state_summary, disposition_checks (Python evaluates quotes), and quality_checks.disputes_pain_care_need in strict order: (1) Invalid Lead if disposition_checks.invalid_lead_reason != 'none'; (2) Not Interested if disposition_checks.unconditional_final_refusal.applies is true and quality_checks.disputes_pain_care_need.applies is false; (3) Appointment Scheduled if disposition_checks.confirmed_slot_day_and_time.applies is true; (4) Follow-up Required if disposition_checks.meaningful_dialogue.applies is true; else (5) Unable to Assess."
+    "Decide using evidence, final_state_summary, disposition_checks, and quality_checks.disputes_pain_care_need in strict order: (1) Invalid Lead if disposition_checks.invalid_lead_reason != 'none'; (2) Not Interested if disposition_checks.unconditional_final_refusal.applies is true and quality_checks.disputes_pain_care_need.applies is false; (3) Appointment Scheduled if disposition_checks.confirmed_slot_day_and_time.applies is true; (4) Follow-up Required if disposition_checks.meaningful_dialogue.applies is true; else (5) Unable to Assess."
 )
 
 SUB_DISPOSITION_ENUM = enum(
@@ -168,7 +152,7 @@ SUB_DISPOSITION_ENUM = enum(
 
 LEAD_QUALITY_ENUM = enum(
     ["High", "Medium", "Low", "Not Qualified", "Not Assessable"],
-    "Decide from direct_disposition and quality_checks (Python evaluates quotes): Invalid Lead -> Not Qualified; Unable to Assess -> Not Assessable; Not Interested -> Low; Appointment Scheduled -> High (0-6 days from call_started_at) or Medium (7+ days); Follow-up Required -> Not Assessable if quality_checks.disputes_pain_care_need.applies, else Low if any of quality_checks.{rejects_offered_treatment, only_enquiring_treated_elsewhere, stated_delay_over_one_month}.applies is true, else Medium."
+    "Decide from direct_disposition and quality_checks: Invalid Lead -> Not Qualified; Unable to Assess -> Not Assessable; Not Interested -> Low; Appointment Scheduled -> High (0-6 days from call_started_at) or Medium (7+ days); Follow-up Required -> Not Assessable if quality_checks.disputes_pain_care_need.applies, else Low if any of quality_checks.{rejects_offered_treatment, only_enquiring_treated_elsewhere, stated_delay_over_one_month}.applies is true, else Medium."
 )
 
 OUTCOME_SCHEMA = obj(
